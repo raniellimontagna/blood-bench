@@ -1,0 +1,50 @@
+namespace bench.wordcount
+
+pub struct Entry { word: str, n: u64 }
+
+pub fn count(text: str) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    let at: u64 = 0
+    while true {
+        let (start, end) = std.text.next_word(text, at)
+        if start == text.len() { break }
+        let _ = m.update_or_insert_str(text[start..end], { => 1 }, { n => n += 1 })
+        at = end
+    }
+    m
+}
+
+pub fn ranked(m: Map<str, u64>) -> Vec<Entry> {
+    let v: Vec<Entry> = []
+    m.for_each { word, n => v.push(Entry { word: word.clone(), n }) }
+    v.sort_by { a, b =>
+        match b.n.cmp(a.n) {
+            .Equal => a.word.cmp(b.word),
+            o => o,
+        }
+    }
+    v
+}
+
+pub fn report(v: Vec<Entry>) -> str {
+    let out = "${v.len()}\n"
+    for i in 0..std.num.min(v.len(), 10) { out.push("${v[i].word} ${v[i].n}\n") }
+    out
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.os.args()[0])?
+    std.sys.Stdio.write_out(report(ranked(count(text))))?
+}
+
+test "counts words, most frequent first" {
+    assert report(ranked(count("b a  b\nc a b\n"))) == "3\nb 3\na 2\nc 1\n"
+}
+
+test "main reads the file through the service, no disk" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/w.txt", "x y x\n")?
+        let text = std.sys.Fs.read_text("/w.txt")?
+        assert report(ranked(count(text))) == "2\nx 2\ny 1\n"
+    }
+}

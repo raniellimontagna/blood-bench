@@ -1,0 +1,12 @@
+# built programs and generated data
+bin/
+data/
+target*/
+.blood/
+api/api-*
+# Portuguese and Spanish charts: python3 charts/render.py pt,es
+charts/pt/
+charts/es/
+# local drafts
+blog/
+.DS_Store

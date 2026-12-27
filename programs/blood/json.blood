@@ -1,0 +1,50 @@
+namespace bench.json
+
+@derive(std.Json)
+pub struct Event { id: u64, user: str, amount: u64, active: bool, tags: Vec<str> }
+
+pub struct Entry { user: str, total: u64 }
+
+pub struct Summary { totals: Map<str, u64>, tags: u64 }
+
+pub fn summarize(text: str) -> Summary fails { std.json.Bad } {
+    let totals: Map<str, u64> = Map.new()
+    let tags: u64 = 0
+    let src: [u8] = text
+    let at: u64 = 0
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        let e = std.json.decode_bytes<Event>(src[start..end])?
+        tags += e.tags.len()
+        if e.active {
+            let amount = e.amount
+            let _ = totals.update_or_insert_str(e.user, { => amount }, { t => t += amount })
+        }
+    }
+    Summary { totals, tags }
+}
+
+pub fn report(s: Summary) -> str {
+    let v: Vec<Entry> = []
+    s.totals.for_each { user, total => v.push(Entry { user: user.clone(), total }) }
+    v.sort_by { a, b =>
+        match b.total.cmp(a.total) {
+            .Equal => a.user.cmp(b.user),
+            o => o,
+        }
+    }
+    let out = "${v.len()} ${s.tags}\n"
+    for i in 0..std.num.min(v.len(), 10) { out.push("${v[i].user} ${v[i].total}\n") }
+    out
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(std.os.args()[0])?
+    std.sys.Stdio.write_out(report(summarize(text)?))?
+}
+
+test "sums active users only" {
+    let text = "{\"id\":1,\"user\":\"a\",\"amount\":5,\"active\":true,\"tags\":[\"x\"]}\n{\"id\":2,\"user\":\"b\",\"amount\":9,\"active\":false,\"tags\":[]}\n"
+    assert report(summarize(text)?) == "1 1\na 5\n"
+}

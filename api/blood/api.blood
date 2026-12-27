@@ -1,0 +1,126 @@
+namespace api
+
+@derive(std.Json)
+pub struct NewLink { url: str }
+
+@derive(std.Json)
+pub struct Created { code: str, url: str }
+
+@derive(std.Json, sql.Row)
+pub struct Stats { pub code: str, pub url: str, pub clicks: i64 }
+
+@derive(sql.Row)
+pub struct Target { pub url: str }
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS links(code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0)"
+const ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+pub fn valid_url(url: str) -> bool {
+    if url.len() > 2048 || !(url.starts_with("http://") || url.starts_with("https://")) { return false }
+    let bytes: [u8] = url
+    for b in bytes {
+        if b < 0x21 || b > 0x7e { return false }
+    }
+    true
+}
+
+fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    for b in std.sys.Random.bytes(7)? {
+        let i = b.to_u64() % 62
+        out.push(ALPHABET[i..i + 1])
+    }
+    out
+}
+
+fn create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } {
+    let link = std.json.decode_bytes<NewLink>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_request", "invalid json")
+    }
+    if !valid_url(link.url) { return http.Response.error_json(400, "bad_request", "invalid url") }
+    try {
+        let code = new_code()?
+        let _ = sql"INSERT INTO links(code, url) VALUES($code, ${link.url})".exec()?
+        http.Response.json(201, Created { code, url: link.url })
+    } catch {
+        _ => http.Response.error_json(500, "internal", "could not save")
+    }
+}
+
+fn follow(code: str) -> http.Response needs { sql.Db } {
+    let found = sql"UPDATE links SET clicks = clicks + 1 WHERE code = $code RETURNING url".returning_opt<Target>() catch {
+        _ => return http.Response.error_json(500, "internal", "database error")
+    }
+    match found {
+        .Some(t) => http.Response.empty(302).with_header("Location", t.url)
+        .None => http.Response.error_json(404, "not_found", "unknown code")
+    }
+}
+
+fn stats(code: str) -> http.Response needs { sql.Db } {
+    let found = sql"SELECT code, url, clicks FROM links WHERE code = $code".query_opt<Stats>() catch {
+        _ => return http.Response.error_json(500, "internal", "database error")
+    }
+    match found {
+        .Some(s) => http.Response.json(200, s)
+        .None => http.Response.error_json(404, "not_found", "unknown code")
+    }
+}
+
+layer Api.Live: http.App needs { sql.Db, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/links", 1)?
+        b.add(.Get, "/links/{code}/stats", 2)?
+        b.add(.Get, "/{code}", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => http.Response.text(200, "ok")
+            1 => create(req)
+            2 => stats(req.param(0) ?? "")
+            _ => follow(req.param(0) ?? "")
+        }
+    }
+}
+
+/// One event loop on its own `SO_REUSEPORT` listener; all of them share the database pool.
+fn serve_shard(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_reuseport(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(args[0])?.to_u16()
+        if args.len() > 2 {
+            provide { sql.sqlite.Open(args[1], .{ readers: 4 }), Api.Live } {
+                sql.exec_script(SCHEMA)?
+                let _ = all { serve_shard(port)?, serve_shard(port)?, serve_shard(port)?, serve_shard(port)? }
+            }
+            return
+        }
+        provide { sql.sqlite.Open(args[1], .{}), Api.Live } {
+            sql.exec_script(SCHEMA)?
+            http.serve(port)?
+        }
+    }
+}
+
+test "create, follow and count, no network or disk" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Api.Live } {
+        sql.exec_script(SCHEMA)?
+        let made = http.call(.Post, "/links", "", "{\"url\":\"https://atto.dev/x\"}")
+        assert made.status == 201
+        let code = sql"SELECT code FROM links".scalar<str>()?
+        assert http.call(.Get, "/$code").header("Location") == .Some("https://atto.dev/x")
+        assert sql"SELECT clicks FROM links".scalar<i64>()? == 1
+        assert http.call(.Get, "/nope").status == 404
+        assert http.call(.Post, "/links", "", "{\"url\":\"ftp://x\"}").status == 400
+        assert http.call(.Post, "/links", "", "{").status == 400
+    }
+}
